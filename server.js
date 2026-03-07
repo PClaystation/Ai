@@ -1,7 +1,6 @@
 const express = require('express');
 const axios = require('axios');
 const cors = require('cors');
-const fs = require('fs');
 const crypto = require('crypto');
 
 const app = express();
@@ -17,7 +16,6 @@ const DEFAULT_MODEL = cleanString(process.env.MODEL_NAME, 'mistral');
 const REQUEST_TIMEOUT_MS = toInt(process.env.REQUEST_TIMEOUT_MS, 120000);
 const MAX_MESSAGE_CHARS = toInt(process.env.MAX_MESSAGE_CHARS, 4000);
 const MAX_HISTORY_MESSAGES = toInt(process.env.MAX_HISTORY_MESSAGES, 24);
-const MAX_CONTEXT_ITEMS = toInt(process.env.MAX_CONTEXT_ITEMS, 8);
 const MAX_SESSION_MESSAGES = toInt(process.env.MAX_SESSION_MESSAGES, 80);
 const SESSION_TTL_MS = toInt(process.env.SESSION_TTL_MS, 12 * 60 * 60 * 1000);
 const MAX_SESSIONS = toInt(process.env.MAX_SESSIONS, 1000);
@@ -63,7 +61,6 @@ const stats = {
 const sessions = new Map();
 const responseCache = new Map();
 const rateLimitBuckets = new Map();
-let infoData = loadInfoData();
 
 const maintenanceTimer = setInterval(() => {
   pruneSessions();
@@ -126,100 +123,34 @@ function createSessionId() {
   return crypto.randomBytes(16).toString('hex');
 }
 
-function loadInfoData() {
-  try {
-    if (!fs.existsSync('info.json')) {
-      return [];
-    }
-
-    const parsed = JSON.parse(fs.readFileSync('info.json', 'utf-8'));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (error) {
-    console.warn('Failed to load info.json, continuing without local context.');
-    return [];
+function normalizeRequestContext(rawContext) {
+  if (typeof rawContext === 'string') {
+    return rawContext.trim().slice(0, 6000);
   }
+
+  if (Array.isArray(rawContext)) {
+    const lines = rawContext
+      .filter((entry) => typeof entry === 'string')
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .slice(0, 20);
+    return lines.join('\n').slice(0, 6000);
+  }
+
+  return '';
 }
 
-function tokenize(text) {
-  if (typeof text !== 'string') {
-    return [];
-  }
-  return (text.toLowerCase().match(/[a-z0-9_./:-]+/g) || []).filter(Boolean);
-}
-
-function scoreContextItem(queryText, queryTokens, item) {
-  if (!item || typeof item !== 'object') {
-    return 0;
-  }
-
-  const topic = typeof item.topic === 'string' ? item.topic.toLowerCase() : '';
-  const description = typeof item.description === 'string' ? item.description.toLowerCase() : '';
-  const keywords = Array.isArray(item.keywords)
-    ? item.keywords.filter((keyword) => typeof keyword === 'string').map((keyword) => keyword.toLowerCase())
-    : [];
-
-  let score = 0;
-  if (topic && queryText.includes(topic)) {
-    score += 8;
-  }
-
-  for (const keyword of keywords) {
-    if (queryText.includes(keyword)) {
-      score += 5;
-    }
-  }
-
-  const referenceTokens = new Set([...tokenize(topic), ...tokenize(description), ...keywords.flatMap((kw) => tokenize(kw))]);
-  for (const token of queryTokens) {
-    if (referenceTokens.has(token)) {
-      score += 1;
-    }
-  }
-
-  return score;
-}
-
-function getRelevantContextItems(userMessage, maxItems = MAX_CONTEXT_ITEMS) {
-  if (!infoData.length || typeof userMessage !== 'string') {
-    return [];
-  }
-
-  const queryText = userMessage.toLowerCase();
-  const queryTokens = tokenize(queryText);
-  return infoData
-    .map((item) => ({ item, score: scoreContextItem(queryText, queryTokens, item) }))
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, maxItems)
-    .map((entry) => entry.item);
-}
-
-function buildContextBlock(userMessage, useContext = true) {
+function buildContextBlock(rawContext, useContext = true) {
   if (!useContext) {
-    return { contextBlock: '', contextTopics: [] };
+    return '';
   }
 
-  const relevantItems = getRelevantContextItems(userMessage);
-  if (!relevantItems.length) {
-    return { contextBlock: '', contextTopics: [] };
+  const normalizedContext = normalizeRequestContext(rawContext);
+  if (!normalizedContext) {
+    return '';
   }
 
-  const lines = relevantItems
-    .map((item, index) => {
-      const topic = typeof item.topic === 'string' ? item.topic : `topic_${index + 1}`;
-      const description = typeof item.description === 'string' ? item.description : '';
-      return `${index + 1}. ${topic}: ${description}`.trim();
-    })
-    .join('\n');
-
-  const contextTopics = relevantItems
-    .map((item) => (typeof item.topic === 'string' ? item.topic : null))
-    .filter(Boolean);
-
-  return {
-    contextBlock: `Local context (use if relevant, do not overfit to it):\n${lines}`,
-    contextTopics
-  };
+  return `Caller-provided context (use only if relevant):\n${normalizedContext}`;
 }
 
 function buildSystemPrompt(style = 'balanced') {
@@ -570,16 +501,17 @@ async function runAssistantTurn({
   model,
   options,
   useContext,
+  requestContext,
   useCache,
   historyMessages,
   session
 }) {
-  const context = buildContextBlock(userMessage, useContext);
+  const contextBlock = buildContextBlock(requestContext, useContext);
   const history = session ? takeLastMessages(session.messages, historyMessages) : [];
   const messages = buildMessages({
     userMessage,
     style,
-    contextBlock: context.contextBlock,
+    contextBlock,
     historyMessages: history
   });
 
@@ -618,7 +550,7 @@ async function runAssistantTurn({
   return {
     ...result,
     cached,
-    contextTopics: context.contextTopics
+    contextIncluded: Boolean(contextBlock)
   };
 }
 
@@ -656,6 +588,7 @@ app.post('/ask', async (req, res) => {
   const model = normalizeModel(req.body?.model);
   const style = normalizeStyle(req.body?.style);
   const useContext = req.body?.useContext !== false;
+  const requestContext = req.body?.context;
   const useCache = req.body?.useCache !== false;
   const optionInput = extractOptionInput(req.body || {});
   const options = normalizeGenerationOptions(optionInput);
@@ -667,6 +600,7 @@ app.post('/ask', async (req, res) => {
       model,
       options,
       useContext,
+      requestContext,
       useCache,
       historyMessages: 0,
       session: null
@@ -694,6 +628,7 @@ app.post('/chat', async (req, res) => {
   const style = normalizeStyle(req.body?.style);
   const model = normalizeModel(req.body?.model);
   const useContext = req.body?.useContext !== false;
+  const requestContext = req.body?.context;
   const useCache = req.body?.useCache !== false;
   const reset = req.body?.reset === true;
   const includeDebug = req.body?.includeDebug === true;
@@ -717,6 +652,7 @@ app.post('/chat', async (req, res) => {
       model,
       options,
       useContext,
+      requestContext,
       useCache,
       historyMessages,
       session
@@ -728,7 +664,7 @@ app.post('/chat', async (req, res) => {
       model,
       backend: result.backend,
       cached: result.cached,
-      contextTopics: result.contextTopics,
+      contextIncluded: result.contextIncluded,
       usage: result.usage
     };
 
@@ -762,6 +698,7 @@ app.post('/chat/stream', async (req, res) => {
   const style = normalizeStyle(req.body?.style);
   const model = normalizeModel(req.body?.model);
   const useContext = req.body?.useContext !== false;
+  const requestContext = req.body?.context;
   const useCache = req.body?.useCache !== false;
   const reset = req.body?.reset === true;
   const historyMessages = clamp(
@@ -777,12 +714,12 @@ app.post('/chat/stream', async (req, res) => {
     session.messages = [];
   }
 
-  const context = buildContextBlock(validation.value, useContext);
+  const contextBlock = buildContextBlock(requestContext, useContext);
   const history = takeLastMessages(session.messages, historyMessages);
   const messages = buildMessages({
     userMessage: validation.value,
     style,
-    contextBlock: context.contextBlock,
+    contextBlock,
     historyMessages: history
   });
   const cacheKey = createCacheKey({ model, options, messages });
@@ -815,7 +752,7 @@ app.post('/chat/stream', async (req, res) => {
           model,
           backend: cached.backend,
           cached: true,
-          contextTopics: context.contextTopics,
+          contextIncluded: Boolean(contextBlock),
           usage: cached.usage
         });
         res.end();
@@ -868,7 +805,7 @@ app.post('/chat/stream', async (req, res) => {
         model,
         backend: finalResult.backend,
         cached: false,
-        contextTopics: context.contextTopics,
+        contextIncluded: Boolean(contextBlock),
         usage: finalResult.usage
       });
       res.end();
@@ -994,14 +931,6 @@ app.get('/models', async (_req, res) => {
   } catch (error) {
     return res.status(502).json({ error: 'Failed to fetch models from Ollama' });
   }
-});
-
-app.post('/reload-context', (_req, res) => {
-  infoData = loadInfoData();
-  return res.json({
-    ok: true,
-    contextItems: infoData.length
-  });
 });
 
 app.get('/stats', (_req, res) => {

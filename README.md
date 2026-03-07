@@ -5,11 +5,11 @@ This project runs an Express API in front of Ollama and provides:
 - Backward-compatible single-turn endpoint (`/ask`)
 - Multi-turn chat sessions (`/chat`)
 - Streaming responses via SSE (`/chat/stream`)
-- Context retrieval from `info.json` (only when relevant)
+- Optional caller-provided context per request
 - Response caching with TTL
 - Per-IP rate limiting
 - Session inspection and cleanup endpoints
-- Model listing, health checks, runtime stats, and context reload
+- Model listing, health checks, and runtime stats
 
 ## Endpoints
 
@@ -20,7 +20,6 @@ This project runs an Express API in front of Ollama and provides:
 - `DELETE /session/:sessionId`: delete one session.
 - `GET /sessions`: list recent sessions.
 - `GET /models`: list Ollama models.
-- `POST /reload-context`: reload `info.json` without restart.
 - `GET /stats`: request/cache/session counters.
 - `GET /health`: API and Ollama connectivity status.
 
@@ -68,7 +67,8 @@ curl -N http://localhost:3001/chat/stream \
 - `style` (`concise` | `balanced` | `detailed`): response depth control.
 - `model` (string): override the default model.
 - `historyMessages` (number): how many prior messages to include.
-- `useContext` (boolean): include relevant `info.json` context (default `true`).
+- `context` (string or string[]): optional caller-provided context for this request only.
+- `useContext` (boolean): use the provided `context` field if present (default `true`).
 - `useCache` (boolean): enable response cache (default `true`).
 - `includeDebug` (boolean, `/chat` only): include debug metadata in response.
 - `options` object:
@@ -92,4 +92,3 @@ curl -N http://localhost:3001/chat/stream \
 - `MAX_CACHE_ITEMS` (default `500`)
 - `RATE_LIMIT_WINDOW_MS` (default `60000`)
 - `RATE_LIMIT_MAX_REQUESTS` (default `80`)
-
