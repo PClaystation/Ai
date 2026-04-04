@@ -14,6 +14,10 @@ const OLLAMA_GENERATE_URL = `${OLLAMA_BASE_URL}/api/generate`;
 const OLLAMA_TAGS_URL = `${OLLAMA_BASE_URL}/api/tags`;
 const DEFAULT_MODEL = cleanString(process.env.MODEL_NAME, 'mistral');
 const REQUEST_TIMEOUT_MS = toInt(process.env.REQUEST_TIMEOUT_MS, 120000);
+const CHAT_BACKEND_TIMEOUT_MS = Math.min(
+  REQUEST_TIMEOUT_MS,
+  toInt(process.env.CHAT_BACKEND_TIMEOUT_MS, 8000)
+);
 const MAX_MESSAGE_CHARS = toInt(process.env.MAX_MESSAGE_CHARS, 4000);
 const MAX_HISTORY_MESSAGES = toInt(process.env.MAX_HISTORY_MESSAGES, 24);
 const MAX_SESSION_MESSAGES = toInt(process.env.MAX_SESSION_MESSAGES, 80);
@@ -430,7 +434,7 @@ async function queryOllamaChat(model, messages, options) {
       options,
       stream: false
     },
-    { timeout: REQUEST_TIMEOUT_MS }
+    { timeout: CHAT_BACKEND_TIMEOUT_MS }
   );
 
   const answer = response?.data?.message?.content;
@@ -471,27 +475,27 @@ async function queryOllamaGenerate(model, messages, options) {
 }
 
 async function generateAssistantReply(model, messages, options) {
-  let chatError = null;
+  let generateError = null;
   try {
-    return await queryOllamaChat(model, messages, options);
+    return await queryOllamaGenerate(model, messages, options);
   } catch (error) {
-    chatError = error;
+    generateError = error;
   }
 
   try {
-    return await queryOllamaGenerate(model, messages, options);
-  } catch (generateError) {
-    if (chatError) {
-      const chatSummary = getErrorSummary(chatError);
+    return await queryOllamaChat(model, messages, options);
+  } catch (chatError) {
+    if (generateError) {
       const generateSummary = getErrorSummary(generateError);
+      const chatSummary = getErrorSummary(chatError);
       const combinedError = new Error(
-        `Both chat and generate backends failed. chat=${chatSummary.message}, generate=${generateSummary.message}`
+        `Both generate and chat backends failed. generate=${generateSummary.message}, chat=${chatSummary.message}`
       );
-      combinedError.chatSummary = chatSummary;
       combinedError.generateSummary = generateSummary;
+      combinedError.chatSummary = chatSummary;
       throw combinedError;
     }
-    throw generateError;
+    throw chatError;
   }
 }
 

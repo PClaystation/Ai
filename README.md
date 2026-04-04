@@ -83,6 +83,7 @@ curl -N http://localhost:3001/chat/stream \
 - `OLLAMA_BASE_URL` (default `http://localhost:11434`)
 - `MODEL_NAME` (default `mistral`)
 - `REQUEST_TIMEOUT_MS` (default `120000`)
+- `CHAT_BACKEND_TIMEOUT_MS` (default `8000`, capped by `REQUEST_TIMEOUT_MS`)
 - `MAX_MESSAGE_CHARS` (default `4000`)
 - `MAX_HISTORY_MESSAGES` (default `24`)
 - `MAX_SESSION_MESSAGES` (default `80`)
